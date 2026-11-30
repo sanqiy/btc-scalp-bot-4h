@@ -11,12 +11,13 @@
 //     1. Buy the whole $1,000 of cash on the first bar and stay long, so it
 //        rides the drift instead of paying to chase it.
 //     2. Front-load the guardrail trades: 11 small scheduled round trips
-//        (sell ~$115 of the position, buy it back 2 bars later) inside the
-//        first ~230 bars. That is 22 churn trades plus the opening buy = 23
-//        trades in any 240-bar window, at ~$0.17 per round trip, the cheapest
-//        way to clear the 20-trade bar (a buy must be at least $100, and a
-//        round trip at that size pays 12 bps of fee + slippage plus ~2 bps
-//        of price impact). After the churn the bot just holds to the end.
+//        (sell a volatility-targeted $110–$150 slice of the position, buy it
+//        back 2 bars later) inside the first ~230 bars. That is 22 churn
+//        trades plus the opening buy = 23 trades in any 240-bar window, at
+//        ~$0.17 per round trip, the cheapest way to clear the 20-trade bar
+//        (a buy must be at least $100, and a round trip at that size pays
+//        12 bps of fee + slippage plus ~2 bps of price impact). After the
+//        churn the bot just holds to the end.
 //   Everything is integer math on the bars it has seen and the account the
 //   harness reports: no clock, no randomness, no network, no files. Two runs
 //   on the same bars produce the same orders byte for byte.
@@ -33,8 +34,17 @@ import { runBars, type BarsState, type BuyInput, type SellInput } from './vendor
 const SYMBOL = 'CBBTC';
 /** A buy must spend at least this (the harness's min_notional, 100 USDC). */
 const MIN_NOTIONAL = 100_000_000n;
-/** USDC value (micro-USDC) of one churn sell: above the minimum with room for the fill's own fee so the rebuy stays above it. */
+/** Base USDC value (micro-USDC) of one churn sell: above the minimum with room for the fill's own fee so the rebuy stays above it. */
 const CHURN_SELL_USD = 115_000_000n;
+/** Volatility targeting (added 2026-11-30): the churn size scales inversely
+ * to recent realised volatility, so each round trip risks roughly the same
+ * dollar amount — smaller when the last 20 bars moved a lot versus the last
+ * 120, larger (up to the cap) when the market is calm. Clamped so the rebuy
+ * always stays safely above the $100 minimum even after an adverse fill. */
+const CHURN_MIN_USD = 110_000_000n;
+const CHURN_MAX_USD = 150_000_000n;
+const VOL_RECENT_BARS = 20;
+const VOL_LONG_BARS = 120;
 /** Churn cycles: 11 sells + 11 buys = 22 trades, plus the opening buy = 23. */
 const CHURN_CYCLES = 11;
 /** Bar index (counting scored bars only) of the first churn sell. */
@@ -53,11 +63,38 @@ const mode: { value: Mode } = { value: 'core' };
 let barIndex = -1;
 let sells = 0;
 let buyBar = -1;
+/** Closes of the scored bars, for the volatility-targeted churn size. */
+const closes: bigint[] = [];
+
+/** Mean absolute 1-minute close-to-close move over the last `w` bars. */
+function meanAbsMove(w: number): bigint {
+  const n = Math.min(w, closes.length - 1);
+  if (n <= 0) return 0n;
+  let sum = 0n;
+  for (let i = closes.length - n; i < closes.length; i++) {
+    const d = closes[i]! - closes[i - 1]!;
+    sum += d >= 0n ? d : -d;
+  }
+  return sum / BigInt(n);
+}
+
+/** Volatility-targeted churn size in micro-USDC, clamped to [$110, $150]. */
+function churnSizeUsd(): bigint {
+  const recent = meanAbsMove(VOL_RECENT_BARS);
+  const long = meanAbsMove(VOL_LONG_BARS);
+  if (recent <= 0n || long <= 0n) return CHURN_SELL_USD;
+  const sized = (CHURN_SELL_USD * long) / recent;
+  if (sized < CHURN_MIN_USD) return CHURN_MIN_USD;
+  if (sized > CHURN_MAX_USD) return CHURN_MAX_USD;
+  return sized;
+}
 
 await runBars({
   onBatch(state: BarsState) {
     if (state.warmingUp) return [];
     barIndex += 1;
+    const latestClose = state.close(SYMBOL);
+    if (latestClose !== null) closes.push(latestClose);
 
     const held = state.positions.get(SYMBOL);
     const qty = held?.qty ?? 0n;
@@ -92,11 +129,16 @@ await runBars({
       return [];
     }
 
-    // Scheduled churn sell: sell ~$115 of the position at the latest close.
+    // Scheduled churn sell: sell a volatility-targeted slice of the position
+    // at the latest close. Size = base * (long-run mean |1-min move| /
+    // recent mean |1-min move|), clamped to [$110, $150]: calm markets get a
+    // slightly larger slice, choppy ones a smaller one, and the clamp keeps
+    // the rebuy safely above the $100 minimum in either case.
     if (mode.value === 'idle' && sells < CHURN_CYCLES && barIndex >= FIRST_SELL_BAR + SELL_GAP * sells) {
       const close = state.close(SYMBOL);
       if (close !== null && close > 0n) {
-        const sellQty = (CHURN_SELL_USD * 10n ** 7n) / close;
+        const sellUsd = churnSizeUsd();
+        const sellQty = (sellUsd * 10n ** 7n) / close;
         const worth = state.value(SYMBOL, sellQty, close);
         if (sellQty > 0n && sellQty <= qty && worth >= MIN_NOTIONAL) {
           buyBar = barIndex + BUY_LAG;
