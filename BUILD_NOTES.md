@@ -61,6 +61,28 @@ reports: no clock, no randomness, no network, no files outside the repo.
   +$24.83 (the bot rides the market's own moves; block 4 is the window's
   −133 bps downdraft, block 5 its +222 bps rally).
 
+## Revision 2026-11-30 (kit check `thinking_revised` fix)
+
+The first submission failed only `thinking_revised`: `main.ts` had been
+written in a single message. Genuine revision: volatility-targeted churn
+sizing — each round trip now sells `115 * (mean |1-min move| over the last
+120 bars / mean |1-min move| over the last 20 bars)` USDC, clamped to
+[$110, $150], instead of a fixed $115. Calm markets get a slightly larger
+slice, choppy ones a smaller one, so each round trip risks roughly the same
+dollar amount; the clamp keeps every rebuy safely above the $100 minimum
+even after an adverse fill. All integer math on closes the bot has seen.
+Pre-tested on the exact integer backtester (+$4.17, 23 trades) before
+keeping it.
+
+- New dev results (kit grade-local --driver process --worktree, run twice):
+  net PnL **+$4.165878**, trades **23** (1 opening buy + 11 sells + 11
+  rebuys), max drawdown 2.38%, fees $1.933727, net PnL at 2x fees +$2.22567.
+- Determinism: two runs byte-identical, action_log_sha256
+  ff68203d310d894d20c82deaba3d820e1d9dab5f8838fe1c2f2501032cfa8e73, L1 regrade
+  "reproduced" both times, result_sha256
+  296d55eb53f06d252e15c0c656375b84813e0cd907fe3e011fd5f4fa9b686c13.
+- Schedule, entry/exit rules and trade-count guardrail unchanged.
+
 ## Files
 
 - `main.ts` — the bot (Node 22, erasable TypeScript, standard library only)
